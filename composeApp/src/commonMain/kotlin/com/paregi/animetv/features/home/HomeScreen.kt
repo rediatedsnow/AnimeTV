@@ -44,7 +44,15 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -136,6 +144,48 @@ internal fun HomeScreen(
     val coroutineScope = rememberCoroutineScope()
     var hasContentFocus by remember { mutableStateOf(false) }
     var pendingHeaderDownFocus by remember { mutableStateOf(false) }
+
+    // Shelf navigation safety net: when Compose's automatic focus search finds no
+    // card above/below (next shelf not composed yet, rows scrolled differently...),
+    // scroll the column a bit and retry instead of leaving the user stuck.
+    val shelfFocusManager = LocalFocusManager.current
+    var shelfNavBusy by remember { mutableStateOf(false) }
+    val shelfVerticalKeyHandler: (androidx.compose.ui.input.key.KeyEvent) -> Boolean = { event ->
+        val down = event.key == Key.DirectionDown
+        val up = event.key == Key.DirectionUp
+        if (event.type != KeyEventType.KeyDown || (!down && !up)) {
+            false
+        } else if (shelfNavBusy) {
+            true
+        } else {
+            val dir = if (down) FocusDirection.Down else FocusDirection.Up
+            if (shelfFocusManager.moveFocus(dir)) {
+                true
+            } else if (if (down) listState.canScrollForward else listState.canScrollBackward) {
+                shelfNavBusy = true
+                coroutineScope.launch {
+                    try {
+                        var moved = false
+                        var attempts = 0
+                        while (!moved && attempts < 3) {
+                            val step = listState.layoutInfo.viewportSize.height * 0.5f
+                            listState.animateScrollBy(if (down) step else -step)
+                            withFrameNanos {}
+                            moved = shelfFocusManager.moveFocus(dir)
+                            attempts++
+                            if (!(if (down) listState.canScrollForward else listState.canScrollBackward)) break
+                        }
+                        if (!moved) shelfFocusManager.moveFocus(dir)
+                    } finally {
+                        shelfNavBusy = false
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
 
     PlatformHighRefreshWhile {
         isActiveSection && (listState.isScrollInProgress || shelfStates.values.any { it.isScrollInProgress })
@@ -384,7 +434,8 @@ internal fun HomeScreen(
             state = listState,
             modifier = Modifier
                 .fillMaxSize()
-                .onFocusChanged { hasContentFocus = it.hasFocus },
+                .onFocusChanged { hasContentFocus = it.hasFocus }
+                .onKeyEvent(shelfVerticalKeyHandler),
             contentPadding = PaddingValues(top = topPad),
             verticalArrangement = Arrangement.spacedBy(shelfSpacing)
         ) {
